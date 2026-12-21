@@ -30,6 +30,7 @@ fn test_create_and_get_split() {
 
     let split_id = client.create(&organizer, &token.address, &goal, &share, &deadline);
     assert_eq!(split_id, 1);
+    assert!(!env.events().all().is_empty());
 
     let split = client.get(&split_id);
     assert_eq!(split.organizer, organizer);
@@ -40,7 +41,6 @@ fn test_create_and_get_split() {
     assert_eq!(split.total, 0);
     assert!(!split.released);
     assert!(!client.has_paid(&split_id, &organizer));
-    assert!(!env.events().all().is_empty());
 }
 
 #[test]

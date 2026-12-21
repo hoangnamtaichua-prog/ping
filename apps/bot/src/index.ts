@@ -259,7 +259,7 @@ app.post("/api/auth/verify", (req: Request, res: Response) => {
       res,
       401,
       "INVALID_INIT_DATA",
-      result.error || "Invalid initData",
+      "Invalid Telegram initData",
     );
   }
   return res.json(result);

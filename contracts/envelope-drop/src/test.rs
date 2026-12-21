@@ -31,8 +31,8 @@ fn test_create_and_multi_claim_with_dust_conservation() {
 
     // 1000 / 3 = 333 each; last claim gets 334 (dust conserved).
     let drop_id = client.create(&creator, &token.address, &1000, &3, &3600);
-    assert_eq!(token.balance(&contract_id), 1000);
     assert!(!env.events().all().is_empty());
+    assert_eq!(token.balance(&contract_id), 1000);
 
     let s1 = client.claim(&drop_id, &user1);
     let s2 = client.claim(&drop_id, &user2);
