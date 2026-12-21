@@ -11,9 +11,11 @@ import {
   Eye,
   EyeOff,
   Gift,
+  LogOut,
+  Mail,
   MessageCircle,
   Paperclip,
-  Pin,
+  Plus,
   RefreshCw,
   Search,
   Send,
@@ -26,6 +28,15 @@ import {
 } from "lucide-react";
 import "./index.css";
 import { applyTheme, loadTheme, THEMES, type ThemeId } from "./themes";
+import {
+  getSavedToken,
+  openEventStream,
+  pingApi,
+  saveToken,
+  type ApiChat,
+  type ApiMessage,
+  type ApiUser,
+} from "./api";
 import {
   claimDrop,
   createDropLink,
@@ -43,41 +54,12 @@ import { getTelegramWebApp } from "./telegram";
 type Tab = "chats" | "pay" | "wallet" | "settings";
 type ChatFilter = "all" | "unread" | "escrow" | "bots";
 type PayMode = "drop" | "envelope" | "split";
+type AuthMode = "login" | "register";
 
-interface ChatMessage {
-  id: string;
-  sender: string;
-  out: boolean;
-  time: string;
-  text?: string;
-  kind?: "text" | "drop" | "envelope" | "split";
-  amount?: string;
-  asset?: SupportedAsset;
-  note?: string;
-  claimed?: boolean;
-  sharesTotal?: number;
-  sharesClaimed?: number;
-  goal?: number;
-  collected?: number;
-  balanceId?: string;
-}
-
-interface ChatThread {
-  id: string;
-  name: string;
-  handle: string;
-  initials: string;
-  category: "direct" | "escrow" | "bot";
-  pinned?: boolean;
-  online?: boolean;
-  unread: number;
-  messages: ChatMessage[];
-}
-
-const CHATS_STORAGE_KEY = "ping_chats_v2";
-
-function nowHHMM(): string {
-  const d = new Date();
+function fmtTime(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
@@ -86,140 +68,35 @@ function shortKey(key: string): string {
   return `${key.slice(0, 6)}…${key.slice(-5)}`;
 }
 
-const DEFAULT_CHATS: ChatThread[] = [
-  {
-    id: "ping-vault",
-    name: "Ping Vault",
-    handle: "@ping_usdc_bot",
-    initials: "PV",
-    category: "bot",
-    pinned: true,
-    online: true,
-    unread: 1,
-    messages: [
-      {
-        id: "m1",
-        sender: "Ping Vault",
-        out: false,
-        time: "09:12",
-        text: "Welcome to Ping — a Telegram-grade messenger settled on Stellar USDC. Every chat supports instant drops, red envelopes, and escrow splits.",
-      },
-      {
-        id: "m2",
-        sender: "Ping Vault",
-        out: false,
-        time: "09:13",
-        kind: "drop",
-        amount: "25.00",
-        asset: "USDC",
-        note: "Welcome bonus drop (testnet demo)",
-        claimed: false,
-      },
-    ],
-  },
-  {
-    id: "weekend-split",
-    name: "Lisbon Dinner Split",
-    handle: "4 members · Soroban Escrow",
-    initials: "LD",
-    category: "escrow",
-    online: true,
-    unread: 2,
-    messages: [
-      {
-        id: "s1",
-        sender: "Alex K.",
-        out: false,
-        time: "18:40",
-        text: "Booked the table for 4. Dropping the escrow split right here so nobody has to chase refunds.",
-      },
-      {
-        id: "s2",
-        sender: "Alex K.",
-        out: false,
-        time: "18:41",
-        kind: "split",
-        amount: "25.00",
-        asset: "USDC",
-        note: "Dinner bill · Auto-refund if deadline passes",
-        goal: 100,
-        collected: 50,
-        claimed: false,
-      },
-    ],
-  },
-  {
-    id: "elena",
-    name: "Elena Morozova",
-    handle: "@elena_m · Verified",
-    initials: "EM",
-    category: "direct",
-    online: true,
-    unread: 0,
-    messages: [
-      {
-        id: "e1",
-        sender: "Elena",
-        out: false,
-        time: "14:22",
-        text: "Got the invoice! Sending the USDC envelope for the design sprint.",
-      },
-      {
-        id: "e2",
-        sender: "You",
-        out: true,
-        time: "14:24",
-        kind: "envelope",
-        amount: "120.00",
-        asset: "USDC",
-        note: "Sprint #4 bonus pool",
-        sharesTotal: 4,
-        sharesClaimed: 3,
-        claimed: true,
-      },
-    ],
-  },
-  {
-    id: "alex",
-    name: "Alex Kovalev",
-    handle: "@alexk",
-    initials: "AK",
-    category: "direct",
-    online: false,
-    unread: 0,
-    messages: [
-      {
-        id: "a1",
-        sender: "Alex",
-        out: false,
-        time: "Yesterday",
-        text: "Ping me when you land — I'll split the cab in USDC.",
-      },
-    ],
-  },
-];
-
-function loadChats(): ChatThread[] {
-  try {
-    const raw = localStorage.getItem(CHATS_STORAGE_KEY);
-    if (!raw) return DEFAULT_CHATS;
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_CHATS;
-  } catch {
-    return DEFAULT_CHATS;
-  }
-}
-
 function App() {
   const tg = getTelegramWebApp();
+  const wallet = useMemo(() => getOrCreateWallet(), []);
   const [theme, setTheme] = useState<ThemeId>(() => loadTheme());
   const [tab, setTab] = useState<Tab>("chats");
-  const [chats, setChats] = useState<ChatThread[]>(() => loadChats());
-  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+
+  // Auth state
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<ApiUser | null>(null);
+  const [authMode, setAuthMode] = useState<AuthMode>("register");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authUsername, setAuthUsername] = useState("");
+  const [authDisplay, setAuthDisplay] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+
+  // Live chats state
+  const [chats, setChats] = useState<ApiChat[]>([]);
+  const [activeChatId, setActiveChatId] = useState<number | null>(null);
+  const [messages, setMessages] = useState<ApiMessage[]>([]);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<ChatFilter>("all");
   const [draft, setDraft] = useState("");
   const [showAttach, setShowAttach] = useState(false);
+
+  // New chat modal
+  const [showNewChat, setShowNewChat] = useState(false);
+  const [peerQuery, setPeerQuery] = useState("");
+  const [peerResults, setPeerResults] = useState<ApiUser[]>([]);
 
   // Pay form state
   const [payMode, setPayMode] = useState<PayMode>("drop");
@@ -232,7 +109,6 @@ function App() {
   const [lastClaimUrl, setLastClaimUrl] = useState<string | null>(null);
 
   // Wallet state
-  const wallet = useMemo(() => getOrCreateWallet(), []);
   const [balances, setBalances] = useState<WalletBalances>({
     xlm: "0",
     usdc: "0",
@@ -244,10 +120,12 @@ function App() {
   const [showSecret, setShowSecret] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const activeChatIdRef = useRef<number | null>(null);
+  activeChatIdRef.current = activeChatId;
 
   const showToast = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2400);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2600);
   };
 
   const haptic = (style: "light" | "medium" | "success" = "light") => {
@@ -268,50 +146,58 @@ function App() {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("./sw.js").catch(() => {});
     }
-    const params = new URLSearchParams(window.location.search);
-    const view = params.get("view");
-    const dropId = params.get("drop");
-    if (view === "drop" || view === "envelope" || view === "split") {
-      setPayMode(view);
-      setTab("pay");
-    }
-    if (dropId) {
-      setActiveChatId("ping-vault");
-      setChats((prev) =>
-        prev.map((c) =>
-          c.id === "ping-vault"
-            ? {
-                ...c,
-                messages: [
-                  ...c.messages,
-                  {
-                    id: `incoming-${dropId}`,
-                    sender: "Ping Drop Link",
-                    out: false,
-                    time: nowHHMM(),
-                    kind: "drop",
-                    amount: params.get("amount") || "10.00",
-                    asset: params.get("asset") === "XLM" ? "XLM" : "USDC",
-                    note: `Claimable balance ${shortKey(dropId)}`,
-                    balanceId: dropId,
-                    claimed: false,
-                  },
-                ],
-              }
-            : c,
-        ),
-      );
-    }
+    (async () => {
+      const saved = getSavedToken();
+      if (saved) {
+        try {
+          const { user: me } = await pingApi.me();
+          setUser(me);
+        } catch {
+          saveToken(null);
+        }
+      }
+      setAuthReady(true);
+    })();
     refreshWallet();
   }, []);
 
+  const refreshChats = async () => {
+    try {
+      const { chats: list } = await pingApi.chats();
+      setChats(list);
+    } catch {}
+  };
+
+  // Load chats + connect live SSE stream when logged in
   useEffect(() => {
-    localStorage.setItem(CHATS_STORAGE_KEY, JSON.stringify(chats));
-  }, [chats]);
+    if (!user) return;
+    const token = getSavedToken();
+    refreshChats();
+    if (!token) return;
+
+    const es = openEventStream(token, {
+      onMessage: (msg) => {
+        refreshChats();
+        if (activeChatIdRef.current === msg.chatId) {
+          setMessages((prev) =>
+            prev.some((m) => m.id === msg.id) ? prev : [...prev, msg],
+          );
+        }
+      },
+      onMessageUpdated: (msg) => {
+        if (activeChatIdRef.current === msg.chatId) {
+          setMessages((prev) => prev.map((m) => (m.id === msg.id ? msg : m)));
+        }
+        refreshChats();
+      },
+      onChatUpdated: () => refreshChats(),
+    });
+    return () => es.close();
+  }, [user]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeChatId, chats.length]);
+  }, [activeChatId, messages.length]);
 
   const refreshWallet = async () => {
     setLoadingWallet(true);
@@ -329,92 +215,136 @@ function App() {
     }
   };
 
-  const activeChat = chats.find((c) => c.id === activeChatId) || null;
-  const totalUnread = chats.reduce((sum, c) => sum + c.unread, 0);
+  // --- Auth handlers ---
+  const handleEmailAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthBusy(true);
+    try {
+      const res =
+        authMode === "register"
+          ? await pingApi.register({
+              email: authEmail,
+              password: authPassword,
+              username: authUsername,
+              displayName: authDisplay || authUsername,
+              publicKey: wallet.publicKey,
+            })
+          : await pingApi.login({
+              email: authEmail,
+              password: authPassword,
+              publicKey: wallet.publicKey,
+            });
+      saveToken(res.token);
+      setUser(res.user);
+      haptic("success");
+      showToast(`Signed in as @${res.user.username}`);
+    } catch (err: any) {
+      showToast(err?.message || "Auth failed");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
-  const filteredChats = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return chats.filter((c) => {
-      if (filter === "unread" && c.unread === 0) return false;
-      if (filter === "escrow" && c.category !== "escrow") return false;
-      if (filter === "bots" && c.category !== "bot") return false;
-      if (!q) return true;
-      return (
-        c.name.toLowerCase().includes(q) ||
-        c.handle.toLowerCase().includes(q) ||
-        c.messages.some((m) =>
-          (m.text || m.note || "").toLowerCase().includes(q),
-        )
-      );
-    });
-  }, [chats, search, filter]);
+  const handleTelegramAuth = async () => {
+    const initData = tg?.initData || "";
+    if (!initData) {
+      showToast("Open Ping inside Telegram to use Telegram login");
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const res = await pingApi.loginTelegram({
+        initData,
+        publicKey: wallet.publicKey,
+      });
+      saveToken(res.token);
+      setUser(res.user);
+      haptic("success");
+      showToast(`Welcome, @${res.user.username}`);
+    } catch (err: any) {
+      showToast(err?.message || "Telegram login failed");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
-  const openChat = (id: string) => {
+  const handleLogout = async () => {
+    try {
+      await pingApi.logout();
+    } catch {}
+    saveToken(null);
+    setUser(null);
+    setChats([]);
+    setMessages([]);
+    setActiveChatId(null);
+  };
+
+  // --- Chat handlers ---
+  const openChat = async (id: number) => {
     setActiveChatId(id);
     setShowAttach(false);
-    setChats((prev) =>
-      prev.map((c) => (c.id === id ? { ...c, unread: 0 } : c)),
-    );
+    try {
+      const { messages: list } = await pingApi.messages(id);
+      setMessages(list);
+      refreshChats();
+    } catch (err: any) {
+      showToast(err?.message || "Failed to load chat");
+    }
     haptic("light");
   };
 
-  const sendTextMessage = () => {
+  const sendTextMessage = async () => {
     const text = draft.trim();
-    if (!text || !activeChat) return;
-    const msg: ChatMessage = {
-      id: `m-${Date.now()}`,
-      sender: "You",
-      out: true,
-      time: nowHHMM(),
-      text,
-      kind: "text",
-    };
-    setChats((prev) =>
-      prev.map((c) =>
-        c.id === activeChat.id ? { ...c, messages: [...c.messages, msg] } : c,
-      ),
-    );
+    if (!text || !activeChatId) return;
     setDraft("");
-    haptic("light");
+    try {
+      const { message } = await pingApi.sendMessage(activeChatId, {
+        kind: "text",
+        text,
+      });
+      setMessages((prev) =>
+        prev.some((m) => m.id === message.id) ? prev : [...prev, message],
+      );
+      refreshChats();
+      haptic("light");
+    } catch (err: any) {
+      showToast(err?.message || "Send failed");
+    }
   };
 
-  const sendQuickUsdcInChat = (
+  const sendQuickUsdcInChat = async (
     kind: "drop" | "envelope" | "split",
     amount: string,
   ) => {
-    if (!activeChat) return;
-    const msg: ChatMessage = {
-      id: `tx-${Date.now()}`,
-      sender: "You",
-      out: true,
-      time: nowHHMM(),
-      kind,
-      amount: Number(amount).toFixed(2),
-      asset: "USDC",
-      note:
-        kind === "drop"
-          ? "Instant chat transfer"
-          : kind === "envelope"
-            ? "Group red envelope"
-            : "Equal-share escrow split",
-      sharesTotal: kind === "envelope" ? 4 : undefined,
-      sharesClaimed: kind === "envelope" ? 1 : undefined,
-      goal: kind === "split" ? Number(amount) * 4 : undefined,
-      collected: kind === "split" ? Number(amount) : undefined,
-      claimed: false,
-    };
-    setChats((prev) =>
-      prev.map((c) =>
-        c.id === activeChat.id ? { ...c, messages: [...c.messages, msg] } : c,
-      ),
-    );
+    if (!activeChatId) return;
     setShowAttach(false);
-    haptic("success");
-    showToast(`${kind.toUpperCase()} $${Number(amount).toFixed(2)} USDC sent`);
+    try {
+      const { message } = await pingApi.sendMessage(activeChatId, {
+        kind,
+        amount,
+        asset: "USDC",
+        note:
+          kind === "drop"
+            ? "Instant chat transfer"
+            : kind === "envelope"
+              ? "Group red envelope"
+              : "Equal-share escrow split",
+        sharesTotal: kind === "envelope" ? 4 : undefined,
+        goal: kind === "split" ? Number(amount) * 4 : undefined,
+      });
+      setMessages((prev) =>
+        prev.some((m) => m.id === message.id) ? prev : [...prev, message],
+      );
+      refreshChats();
+      haptic("success");
+      showToast(`Sent ${amount} USDC ${kind}`);
+    } catch (err: any) {
+      showToast(err?.message || "Failed to send transfer");
+    }
   };
 
-  const handleCardAction = async (chatId: string, msg: ChatMessage) => {
-    if (msg.claimed) return;
+  const handleCardAction = async (msg: ApiMessage) => {
+    if (user && msg.claimedBy.includes(user.id)) return;
     if (msg.balanceId) {
       try {
         await claimDrop({
@@ -423,44 +353,49 @@ function App() {
         });
         await refreshWallet();
       } catch (err: any) {
-        showToast(err?.message || "Claim failed (fund wallet first)");
+        showToast(err?.message || "Fund wallet with XLM first");
         return;
       }
     }
-    setChats((prev) =>
-      prev.map((c) =>
-        c.id !== chatId
-          ? c
-          : {
-              ...c,
-              messages: c.messages.map((m) =>
-                m.id !== msg.id
-                  ? m
-                  : {
-                      ...m,
-                      claimed: true,
-                      collected:
-                        m.kind === "split" && m.goal
-                          ? Math.min(
-                              m.goal,
-                              (m.collected || 0) + Number(m.amount || 0),
-                            )
-                          : m.collected,
-                      sharesClaimed:
-                        m.kind === "envelope" && m.sharesTotal
-                          ? Math.min(m.sharesTotal, (m.sharesClaimed || 0) + 1)
-                          : m.sharesClaimed,
-                    },
-              ),
-            },
-      ),
-    );
-    haptic("success");
-    showToast(
-      msg.kind === "split"
-        ? `Chipped in ${msg.amount} ${msg.asset || "USDC"}`
-        : `Claimed ${msg.amount} ${msg.asset || "USDC"}`,
-    );
+    try {
+      const { message } = await pingApi.claimMessage(msg.id);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === message.id ? message : m)),
+      );
+      haptic("success");
+      showToast(
+        msg.kind === "split"
+          ? `Chipped in ${msg.amount} ${msg.asset || "USDC"}`
+          : `Claimed ${msg.amount} ${msg.asset || "USDC"}`,
+      );
+    } catch (err: any) {
+      showToast(err?.message || "Already claimed");
+    }
+  };
+
+  const handleSearchPeers = async (val: string) => {
+    setPeerQuery(val);
+    if (val.trim().length < 2) {
+      setPeerResults([]);
+      return;
+    }
+    try {
+      const { users } = await pingApi.searchUsers(val);
+      setPeerResults(users);
+    } catch {}
+  };
+
+  const handleStartDirect = async (identifier: string) => {
+    try {
+      const { chatId } = await pingApi.openDirect(identifier);
+      setShowNewChat(false);
+      setPeerQuery("");
+      setPeerResults([]);
+      await refreshChats();
+      await openChat(chatId);
+    } catch (err: any) {
+      showToast(err?.message || "User not found");
+    }
   };
 
   const handleCreatePayment = async (e: React.FormEvent) => {
@@ -482,46 +417,25 @@ function App() {
         setLastClaimUrl(res.claimUrl);
         await refreshWallet();
         showToast(`${payAsset} Drop created on Stellar Testnet`);
-      } else {
-        const targetChatId =
-          payMode === "split" ? "weekend-split" : "ping-vault";
-        const newMsg: ChatMessage = {
-          id: `pay-${Date.now()}`,
-          sender: "You",
-          out: true,
-          time: nowHHMM(),
+      } else if (chats.length > 0) {
+        const targetId = activeChatId || chats[0].id;
+        await pingApi.sendMessage(targetId, {
           kind: payMode,
           amount: amt.toFixed(2),
           asset: payAsset,
-          note:
-            payNote.trim() ||
-            (payMode === "drop"
-              ? "Direct claimable link"
-              : payMode === "envelope"
-                ? `Split across ${payShares} claims`
-                : "Soroban escrow pool"),
+          note: payNote.trim() || `Ping ${payMode} transfer`,
           sharesTotal:
             payMode === "envelope"
               ? Math.max(1, parseInt(payShares, 10) || 4)
               : undefined,
-          sharesClaimed: payMode === "envelope" ? 0 : undefined,
           goal:
             payMode === "split"
               ? Math.max(amt, parseFloat(payGoal) || amt * 4)
               : undefined,
-          collected: payMode === "split" ? amt : undefined,
-          claimed: false,
-        };
-        setChats((prev) =>
-          prev.map((c) =>
-            c.id === targetChatId
-              ? { ...c, messages: [...c.messages, newMsg] }
-              : c,
-          ),
-        );
-        setActiveChatId(targetChatId);
-        setTab("chats");
+        });
         setPayNote("");
+        await openChat(targetId);
+        setTab("chats");
         showToast(`${payAsset} ${payMode} posted to chat`);
       }
       haptic("success");
@@ -566,8 +480,167 @@ function App() {
     );
   };
 
+  const activeChat = chats.find((c) => c.id === activeChatId) || null;
+  const totalUnread = chats.reduce((sum, c) => sum + c.unread, 0);
   const displayUsdc = Number(balances.usdc || 0).toFixed(2);
   const displayXlm = Number(balances.xlm || 0).toFixed(1);
+
+  const filteredChats = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return chats.filter((c) => {
+      if (filter === "unread" && c.unread === 0) return false;
+      if (filter === "escrow" && c.kind !== "escrow") return false;
+      if (filter === "bots" && c.kind !== "bot") return false;
+      if (!q) return true;
+      return (
+        c.title.toLowerCase().includes(q) ||
+        c.handle.toLowerCase().includes(q) ||
+        (c.lastMessage?.text || c.lastMessage?.note || "")
+          .toLowerCase()
+          .includes(q)
+      );
+    });
+  }, [chats, search, filter]);
+
+  // --- Auth Screen ---
+  if (!authReady) {
+    return (
+      <div
+        className="shell"
+        style={{ justifyContent: "center", alignItems: "center" }}
+      >
+        <div className="brand-mark">
+          <Zap size={18} />
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="shell">
+        {toast && <div className="toast">{toast}</div>}
+        <header className="topbar">
+          <div className="brand">
+            <div className="brand-mark">
+              <Zap size={16} />
+            </div>
+            <div>
+              <div className="brand-title">Ping</div>
+              <div className="brand-sub">
+                <span className="dot-live" /> Live USDC Messenger · 404nfd
+              </div>
+            </div>
+          </div>
+        </header>
+        <main className="content section">
+          <div className="card">
+            <div className="card-label">
+              {authMode === "register" ? "Create Account" : "Sign In"}
+            </div>
+            <div
+              style={{
+                fontSize: 13.5,
+                color: "var(--muted)",
+                lineHeight: 1.45,
+              }}
+            >
+              Real-time messaging synced to your server (`ping.404nfd.net`) with
+              Stellar USDC wallet attached.
+            </div>
+            <div className="seg seg-2">
+              <button
+                type="button"
+                className={authMode === "register" ? "active" : ""}
+                onClick={() => setAuthMode("register")}
+              >
+                Create Account
+              </button>
+              <button
+                type="button"
+                className={authMode === "login" ? "active" : ""}
+                onClick={() => setAuthMode("login")}
+              >
+                Sign In
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleEmailAuth}
+              style={{ display: "flex", flexDirection: "column", gap: 10 }}
+            >
+              {authMode === "register" && (
+                <>
+                  <div className="field">
+                    <label>Username (@handle)</label>
+                    <input
+                      className="input mono"
+                      value={authUsername}
+                      onChange={(e) => setAuthUsername(e.target.value)}
+                      placeholder="alice_usdc"
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Display Name</label>
+                    <input
+                      className="input"
+                      value={authDisplay}
+                      onChange={(e) => setAuthDisplay(e.target.value)}
+                      placeholder="Alice"
+                    />
+                  </div>
+                </>
+              )}
+              <div className="field">
+                <label>Email</label>
+                <input
+                  className="input"
+                  type="email"
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>Password</label>
+                <input
+                  className="input"
+                  type="password"
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  placeholder="Minimum 6 characters"
+                  required
+                />
+              </div>
+              <button
+                className="btn btn-primary"
+                type="submit"
+                disabled={authBusy}
+              >
+                <Mail size={15} />
+                {authBusy
+                  ? "Connecting…"
+                  : authMode === "register"
+                    ? "Create Account with Email"
+                    : "Sign In with Email"}
+              </button>
+            </form>
+
+            <button
+              className="btn"
+              type="button"
+              disabled={authBusy}
+              onClick={handleTelegramAuth}
+            >
+              <Send size={15} /> Continue with Telegram
+            </button>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="shell">
@@ -585,13 +658,12 @@ function App() {
               <ArrowLeft size={18} />
             </button>
             <div
-              className={`avatar avatar-sm ${activeChat.category !== "direct" ? "accent" : ""}`}
+              className={`avatar avatar-sm ${activeChat.kind !== "direct" ? "accent" : ""}`}
             >
               {activeChat.initials}
-              {activeChat.online && <span className="online-ring" />}
             </div>
             <div>
-              <div className="brand-title">{activeChat.name}</div>
+              <div className="brand-title">{activeChat.title}</div>
               <div className="brand-sub">{activeChat.handle}</div>
             </div>
           </div>
@@ -614,7 +686,7 @@ function App() {
             <div>
               <div className="brand-title">Ping</div>
               <div className="brand-sub">
-                <span className="dot-live" /> Stellar USDC · Testnet
+                <span className="dot-live" /> @{user.username} · USDC Live
               </div>
             </div>
           </div>
@@ -631,16 +703,67 @@ function App() {
       <main className="content">
         {tab === "chats" && !activeChat && (
           <>
-            <div className="search-wrap">
-              <div className="search-box">
+            <div className="search-wrap" style={{ display: "flex", gap: 8 }}>
+              <div className="search-box" style={{ flex: 1 }}>
                 <Search size={16} />
                 <input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search chats, @handles, USDC transfers…"
+                  placeholder="Search chats…"
                 />
               </div>
+              <button
+                className="icon-btn accent"
+                onClick={() => setShowNewChat((v) => !v)}
+                aria-label="New chat"
+              >
+                <Plus size={18} />
+              </button>
             </div>
+
+            {showNewChat && (
+              <div
+                className="section"
+                style={{ paddingTop: 4, paddingBottom: 6 }}
+              >
+                <div className="card">
+                  <div className="card-label">Start Direct Chat</div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      className="input"
+                      value={peerQuery}
+                      onChange={(e) => handleSearchPeers(e.target.value)}
+                      placeholder="@username or email"
+                    />
+                    <button
+                      className="btn btn-primary btn-sm"
+                      style={{ width: "auto" }}
+                      onClick={() => handleStartDirect(peerQuery)}
+                    >
+                      Open
+                    </button>
+                  </div>
+                  {peerResults.map((p) => (
+                    <button
+                      key={p.id}
+                      className="tx-row"
+                      style={{
+                        background: "transparent",
+                        border: "none",
+                        width: "100%",
+                        textAlign: "left",
+                        color: "var(--text)",
+                        cursor: "pointer",
+                      }}
+                      onClick={() => handleStartDirect(p.username)}
+                    >
+                      <span style={{ fontWeight: 600 }}>{p.displayName}</span>
+                      <span className="chat-time mono">@{p.username}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="chip-row">
               {(["all", "unread", "escrow", "bots"] as ChatFilter[]).map(
@@ -655,7 +778,7 @@ function App() {
                       : f === "unread"
                         ? `Unread${totalUnread ? ` (${totalUnread})` : ""}`
                         : f === "escrow"
-                          ? "Escrow Splits"
+                          ? "Escrow"
                           : "Bots"}
                   </button>
                 ),
@@ -664,7 +787,7 @@ function App() {
 
             <div>
               {filteredChats.map((chat) => {
-                const last = chat.messages[chat.messages.length - 1];
+                const last = chat.lastMessage;
                 const preview = last?.text
                   ? last.text
                   : last?.kind === "drop"
@@ -672,8 +795,8 @@ function App() {
                     : last?.kind === "envelope"
                       ? `Envelope · ${last.amount} ${last.asset || "USDC"}`
                       : last?.kind === "split"
-                        ? `Split Escrow · ${last.amount} ${last.asset || "USDC"}`
-                        : "No messages yet";
+                        ? `Split · ${last.amount} ${last.asset || "USDC"}`
+                        : "Start chatting…";
                 return (
                   <button
                     key={chat.id}
@@ -681,21 +804,15 @@ function App() {
                     onClick={() => openChat(chat.id)}
                   >
                     <div
-                      className={`avatar ${chat.category !== "direct" ? "accent" : ""}`}
+                      className={`avatar ${chat.kind !== "direct" ? "accent" : ""}`}
                     >
                       {chat.initials}
-                      {chat.online && <span className="online-ring" />}
                     </div>
                     <div className="chat-meta">
                       <div className="chat-top">
-                        <span className="chat-name">
-                          {chat.pinned && (
-                            <Pin size={12} color="var(--accent)" />
-                          )}
-                          {chat.name}
-                        </span>
+                        <span className="chat-name">{chat.title}</span>
                         <span className="chat-time mono">
-                          {last?.time || ""}
+                          {fmtTime(last?.createdAt)}
                         </span>
                       </div>
                       <div className="chat-bottom">
@@ -714,92 +831,96 @@ function App() {
 
         {tab === "chats" && activeChat && (
           <div className="chat-messages">
-            <div className="day-pill">Today · Settled on Stellar</div>
-            {activeChat.messages.map((m) => (
-              <div key={m.id} className={`msg-row ${m.out ? "out" : "in"}`}>
-                {m.kind && m.kind !== "text" ? (
-                  <div className="pay-card">
-                    <div className="pay-card-head">
-                      <span
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 5,
-                        }}
-                      >
-                        {m.kind === "drop" && <Zap size={13} />}
-                        {m.kind === "envelope" && <Gift size={13} />}
-                        {m.kind === "split" && <Split size={13} />}
-                        {m.kind === "drop"
-                          ? "USDC Drop"
-                          : m.kind === "envelope"
-                            ? "Red Envelope"
-                            : "Soroban Split"}
-                      </span>
-                      <span className="mono">{m.time}</span>
-                    </div>
-                    <div className="pay-card-amount num">
-                      {m.amount}
-                      <span>{m.asset || "USDC"}</span>
-                    </div>
-                    {m.note && <div className="pay-card-note">{m.note}</div>}
-                    {m.kind === "envelope" && m.sharesTotal && (
-                      <>
-                        <div className="progress">
-                          <div
-                            style={{
-                              width: `${Math.min(100, ((m.sharesClaimed || 0) / m.sharesTotal) * 100)}%`,
-                            }}
-                          />
-                        </div>
-                        <div className="chat-time mono">
-                          {m.sharesClaimed || 0}/{m.sharesTotal} shares claimed
-                        </div>
-                      </>
-                    )}
-                    {m.kind === "split" && m.goal && (
-                      <>
-                        <div className="progress">
-                          <div
-                            style={{
-                              width: `${Math.min(100, ((m.collected || 0) / m.goal) * 100)}%`,
-                            }}
-                          />
-                        </div>
-                        <div className="chat-time mono">
-                          ${m.collected || 0} / ${m.goal} USDC pooled
-                        </div>
-                      </>
-                    )}
-                    <button
-                      className={`btn btn-sm ${m.claimed ? "" : "btn-primary"}`}
-                      disabled={m.claimed}
-                      onClick={() => handleCardAction(activeChat.id, m)}
-                    >
-                      {m.claimed ? (
+            <div className="day-pill">Live · End-to-End Server Sync</div>
+            {messages.map((m) => {
+              const out = m.senderId === user.id;
+              const claimed = m.claimedBy.includes(user.id);
+              return (
+                <div key={m.id} className={`msg-row ${out ? "out" : "in"}`}>
+                  {m.kind && m.kind !== "text" ? (
+                    <div className="pay-card">
+                      <div className="pay-card-head">
+                        <span
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 5,
+                          }}
+                        >
+                          {m.kind === "drop" && <Zap size={13} />}
+                          {m.kind === "envelope" && <Gift size={13} />}
+                          {m.kind === "split" && <Split size={13} />}
+                          {m.kind === "drop"
+                            ? "USDC Drop"
+                            : m.kind === "envelope"
+                              ? "Red Envelope"
+                              : "Soroban Split"}
+                        </span>
+                        <span className="mono">{fmtTime(m.createdAt)}</span>
+                      </div>
+                      <div className="pay-card-amount num">
+                        {m.amount}
+                        <span>{m.asset || "USDC"}</span>
+                      </div>
+                      {m.note && <div className="pay-card-note">{m.note}</div>}
+                      {m.kind === "envelope" && m.sharesTotal && (
                         <>
-                          <Check size={14} />{" "}
-                          {m.kind === "split" ? "Contributed" : "Claimed"}
+                          <div className="progress">
+                            <div
+                              style={{
+                                width: `${Math.min(100, ((m.sharesClaimed || 0) / m.sharesTotal) * 100)}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="chat-time mono">
+                            {m.sharesClaimed || 0}/{m.sharesTotal} claimed
+                          </div>
                         </>
-                      ) : m.kind === "split" ? (
-                        `Chip in ${m.amount} ${m.asset || "USDC"}`
-                      ) : (
-                        `Claim ${m.amount} ${m.asset || "USDC"}`
                       )}
-                    </button>
-                  </div>
-                ) : (
-                  <div className="bubble">
-                    {!m.out && <div className="msg-sender">{m.sender}</div>}
-                    <div>{m.text}</div>
-                    <div className="msg-foot mono">
-                      {m.time}
-                      {m.out && <CheckCheck size={13} color="var(--accent)" />}
+                      {m.kind === "split" && m.goal && (
+                        <>
+                          <div className="progress">
+                            <div
+                              style={{
+                                width: `${Math.min(100, ((m.collected || 0) / m.goal) * 100)}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="chat-time mono">
+                            ${m.collected || 0} / ${m.goal} USDC pooled
+                          </div>
+                        </>
+                      )}
+                      <button
+                        className={`btn btn-sm ${claimed ? "" : "btn-primary"}`}
+                        disabled={claimed}
+                        onClick={() => handleCardAction(m)}
+                      >
+                        {claimed ? (
+                          <>
+                            <Check size={14} />{" "}
+                            {m.kind === "split" ? "Contributed" : "Claimed"}
+                          </>
+                        ) : m.kind === "split" ? (
+                          `Chip in ${m.amount} ${m.asset || "USDC"}`
+                        ) : (
+                          `Claim ${m.amount} ${m.asset || "USDC"}`
+                        )}
+                      </button>
                     </div>
-                  </div>
-                )}
-              </div>
-            ))}
+                  ) : (
+                    <div className="bubble">
+                      {!out && <div className="msg-sender">{m.senderName}</div>}
+                      <div>{m.text}</div>
+                      <div className="msg-foot mono">
+                        {fmtTime(m.createdAt)}
+                        {out && <CheckCheck size={13} color="var(--accent)" />}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             <div ref={endRef} />
           </div>
         )}
@@ -824,7 +945,6 @@ function App() {
                   </button>
                 ))}
               </div>
-
               <div className="seg seg-2">
                 {(["USDC", "XLM"] as SupportedAsset[]).map((a) => (
                   <button
@@ -837,7 +957,6 @@ function App() {
                   </button>
                 ))}
               </div>
-
               <div className="field">
                 <label>Amount ({payAsset})</label>
                 <input
@@ -850,7 +969,6 @@ function App() {
                   required
                 />
               </div>
-
               <div className="chip-row" style={{ padding: "2px 0" }}>
                 {["5", "10", "25", "50", "100"].map((v) => (
                   <button
@@ -863,7 +981,6 @@ function App() {
                   </button>
                 ))}
               </div>
-
               {payMode === "envelope" && (
                 <div className="field">
                   <label>Number of recipients</label>
@@ -877,7 +994,6 @@ function App() {
                   />
                 </div>
               )}
-
               {payMode === "split" && (
                 <div className="field">
                   <label>Total escrow goal ({payAsset})</label>
@@ -890,7 +1006,6 @@ function App() {
                   />
                 </div>
               )}
-
               <div className="field">
                 <label>Message note</label>
                 <input
@@ -900,7 +1015,6 @@ function App() {
                   placeholder="Dinner, invoice, bonus drop…"
                 />
               </div>
-
               <button
                 className="btn btn-primary"
                 type="submit"
@@ -911,7 +1025,6 @@ function App() {
                   ? "Submitting…"
                   : `Send ${payAmount} ${payAsset} ${payMode}`}
               </button>
-
               {lastClaimUrl && (
                 <div
                   className="card"
@@ -962,7 +1075,6 @@ function App() {
                     : "No USDC Trustline"}
                 </span>
               </div>
-
               <div
                 className="mono"
                 style={{
@@ -986,7 +1098,6 @@ function App() {
                   <Copy size={13} /> Copy
                 </button>
               </div>
-
               <div className="grid-2">
                 <button
                   className="btn"
@@ -1004,7 +1115,6 @@ function App() {
                   {balances.hasUsdcTrustline ? "USDC Ready" : "Enable USDC"}
                 </button>
               </div>
-
               <button
                 className="btn btn-sm"
                 onClick={refreshWallet}
@@ -1014,7 +1124,6 @@ function App() {
                 {loadingWallet ? "Refreshing…" : "Refresh from Horizon"}
               </button>
             </div>
-
             <div className="card">
               <div className="card-label">On-Chain Activity</div>
               {payments.length === 0 ? (
@@ -1063,6 +1172,18 @@ function App() {
         {tab === "settings" && (
           <div className="section">
             <div className="card">
+              <div className="card-label">Account</div>
+              <div style={{ fontWeight: 700, fontSize: 16 }}>
+                {user.displayName}
+              </div>
+              <div className="chat-time mono">
+                @{user.username} {user.email ? `· ${user.email}` : "· Telegram"}
+              </div>
+              <button className="btn btn-sm" onClick={handleLogout}>
+                <LogOut size={14} /> Sign Out
+              </button>
+            </div>
+            <div className="card">
               <div className="card-label">Messenger Theme</div>
               <div className="theme-grid">
                 {THEMES.map((t) => (
@@ -1096,37 +1217,20 @@ function App() {
                 ))}
               </div>
             </div>
-
             <div className="card">
-              <div className="card-label">Android & PWA Install</div>
-              <div
-                style={{
-                  fontSize: 13,
-                  color: "var(--muted)",
-                  lineHeight: 1.45,
-                }}
-              >
-                Install Ping directly to your Android home screen via Chrome
-                (“Add to Home screen”), or download the compiled APK artifact
-                from GitHub Actions (`Android APK` workflow).
-              </div>
+              <div className="card-label">Android App</div>
               <a
                 className="btn btn-sm"
                 style={{ textDecoration: "none" }}
-                href="https://github.com/markankamaransheogarat-sys/ping/actions"
+                href="https://github.com/markankamaransheogarat-sys/ping/releases/latest"
                 target="_blank"
                 rel="noreferrer"
               >
-                <Smartphone size={14} /> Open Android APK Builds
+                <Smartphone size={14} /> Download Latest Android APK
               </a>
             </div>
-
             <div className="card">
               <div className="card-label">Self-Custody Key Backup</div>
-              <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                Testnet key stored locally on this device only. Never share your
-                secret key.
-              </div>
               {showSecret && (
                 <div
                   className="mono"
