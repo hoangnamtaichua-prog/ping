@@ -1,0 +1,49 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+    paths:
+      - "apps/miniapp/**"
+
+jobs:
+  build-apk:
+    name: Build Ping USDC Android Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build Web Bundle
+        run: |
+          cd apps/miniapp
+          npm ci
+          npm run build
+
+      - name: Wrap with Capacitor & Compile Debug APK
+        run: |
+          cd apps/miniapp
+          npm install --no-save @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap init "Ping USDC" "app.ping.usdc" --web-dir dist
+          npx cap add android
+          npx cap sync android
+          cd android
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ping-usdc-messenger-debug-apk
+          path: apps/miniapp/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
