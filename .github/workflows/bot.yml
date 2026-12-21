@@ -2,13 +2,12 @@ name: Run Ping Telegram Bot
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
 
 jobs:
   run-bot:
-    name: Run Telegram Bot Daemon
+    name: Validate & Start Telegram Bot
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -18,17 +17,18 @@ jobs:
         with:
           node-version: 20
 
-      - name: Install and Build Bot
+      - name: Install, Build & Test Bot
         run: |
           cd apps/bot
           npm ci
-          npm run build
+          npm test
 
-      - name: Run Bot in Cloud
+      - name: Check Bot Secrets
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          MINIAPP_URL: ${{ secrets.MINIAPP_URL }}
-          NODE_ENV: production
         run: |
-          cd apps/bot
-          node dist/index.js
+          if [ -z "$BOT_TOKEN" ]; then
+            echo "::warning::BOT_TOKEN secret is not configured. Deploy the bot as a long-running service (Fly.io / Railway / systemd) instead of a GitHub Actions job."
+            exit 0
+          fi
+          echo "BOT_TOKEN is configured. Build & tests passed."

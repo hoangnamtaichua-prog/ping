@@ -1,7 +1,10 @@
 #![cfg(test)]
 
 use super::*;
-use soroban_sdk::{testutils::{Address as _, Ledger}, token, Address, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Events as _, Ledger},
+    token, Address, Env,
+};
 
 fn create_token<'a>(env: &Env, admin: &Address) -> token::Client<'a> {
     let token_contract = env.register_stellar_asset_contract_v2(admin.clone());
@@ -12,6 +15,7 @@ fn create_token<'a>(env: &Env, admin: &Address) -> token::Client<'a> {
 fn test_create_and_get_split() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(100);
 
     let contract_id = env.register(SplitEscrow, ());
     let client = SplitEscrowClient::new(&env, &contract_id);
@@ -34,7 +38,39 @@ fn test_create_and_get_split() {
     assert_eq!(split.share, share);
     assert_eq!(split.deadline, deadline);
     assert_eq!(split.total, 0);
-    assert_eq!(split.released, false);
+    assert!(!split.released);
+    assert!(!client.has_paid(&split_id, &organizer));
+    assert!(!env.events().all().is_empty());
+}
+
+#[test]
+fn test_create_rejects_invalid_amounts_and_deadline() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(500);
+
+    let contract_id = env.register(SplitEscrow, ());
+    let client = SplitEscrowClient::new(&env, &contract_id);
+    let organizer = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = create_token(&env, &token_admin);
+
+    assert_eq!(
+        client.try_create(&organizer, &token.address, &0, &10, &1000),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(
+        client.try_create(&organizer, &token.address, &100, &0, &1000),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(
+        client.try_create(&organizer, &token.address, &100, &10, &500),
+        Err(Ok(Error::InvalidDeadline))
+    );
+    assert_eq!(
+        client.try_create(&organizer, &token.address, &100, &10, &499),
+        Err(Ok(Error::InvalidDeadline))
+    );
 }
 
 #[test]
@@ -57,35 +93,36 @@ fn test_contribute_and_release_when_goal_met() {
     let share = 20_000_000i128; // 2 USDC
     let deadline = 2000u64;
 
-    // Mint tokens to participants
     token_sac.mint(&participant_1, &share);
     token_sac.mint(&participant_2, &share);
 
     let split_id = client.create(&organizer, &token.address, &goal, &share, &deadline);
 
-    // Participant 1 contributes
     client.contribute(&split_id, &participant_1);
-    let split = client.get(&split_id);
-    assert_eq!(split.total, share);
-    assert_eq!(token.balance(&participant_1), 0);
+    assert!(client.has_paid(&split_id, &participant_1));
+    assert!(!client.has_paid(&split_id, &participant_2));
+    assert_eq!(client.get(&split_id).total, share);
     assert_eq!(token.balance(&contract_id), share);
 
-    // Participant 2 contributes -> goal met
+    // Goal not yet met -> cannot release
+    assert_eq!(client.try_release(&split_id), Err(Ok(Error::GoalNotMet)));
+
     client.contribute(&split_id, &participant_2);
-    let split = client.get(&split_id);
-    assert_eq!(split.total, goal);
+    assert!(client.has_paid(&split_id, &participant_2));
+    assert_eq!(client.get(&split_id).total, goal);
     assert_eq!(token.balance(&contract_id), goal);
 
-    // Release to organizer
     client.release(&split_id);
-    let split = client.get(&split_id);
-    assert!(split.released);
+    assert!(client.get(&split_id).released);
     assert_eq!(token.balance(&contract_id), 0);
     assert_eq!(token.balance(&organizer), goal);
+
+    // Cannot release twice
+    assert_eq!(client.try_release(&split_id), Err(Ok(Error::GoalNotMet)));
 }
 
 #[test]
-fn test_refund_after_deadline_when_goal_not_met() {
+fn test_refund_deadline_boundary_and_conservation() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -98,7 +135,6 @@ fn test_refund_after_deadline_when_goal_not_met() {
     let token_sac = token::StellarAssetClient::new(&env, &token.address);
 
     let participant = Address::generate(&env);
-
     let goal = 100_000_000i128;
     let share = 25_000_000i128;
     let deadline = 1000u64;
@@ -107,21 +143,37 @@ fn test_refund_after_deadline_when_goal_not_met() {
 
     let split_id = client.create(&organizer, &token.address, &goal, &share, &deadline);
     client.contribute(&split_id, &participant);
+    assert!(client.has_paid(&split_id, &participant));
 
-    assert_eq!(token.balance(&contract_id), share);
+    // Before deadline: refund rejected
+    env.ledger().set_timestamp(deadline - 1);
+    assert_eq!(
+        client.try_refund(&split_id, &participant),
+        Err(Ok(Error::NotRefundable))
+    );
 
-    // Fast-forward ledger time past deadline
-    env.ledger().set_timestamp(deadline + 10);
+    // At exact deadline: contribute closed, refund allowed
+    env.ledger().set_timestamp(deadline);
+    let late_user = Address::generate(&env);
+    token_sac.mint(&late_user, &share);
+    assert_eq!(
+        client.try_contribute(&split_id, &late_user),
+        Err(Ok(Error::SplitClosed))
+    );
 
-    // Refund participant
     client.refund(&split_id, &participant);
-
+    assert!(!client.has_paid(&split_id, &participant));
     assert_eq!(token.balance(&contract_id), 0);
     assert_eq!(token.balance(&participant), share);
+
+    // Second refund fails
+    assert_eq!(
+        client.try_refund(&split_id, &participant),
+        Err(Ok(Error::NothingToRefund))
+    );
 }
 
 #[test]
-#[should_panic(expected = "already paid")]
 fn test_cannot_contribute_twice() {
     let env = Env::default();
     env.mock_all_auths();
@@ -135,52 +187,41 @@ fn test_cannot_contribute_twice() {
     let token_sac = token::StellarAssetClient::new(&env, &token.address);
 
     let participant = Address::generate(&env);
-    let share = 10_000_000i128;
+    let share = 20_000_000i128;
     token_sac.mint(&participant, &(share * 2));
 
-    let split_id = client.create(&organizer, &token.address, &(share * 2), &share, &1000);
+    let split_id = client.create(&organizer, &token.address, &100_000_000, &share, &1000);
     client.contribute(&split_id, &participant);
-    client.contribute(&split_id, &participant);
+    assert_eq!(
+        client.try_contribute(&split_id, &participant),
+        Err(Ok(Error::AlreadyPaid))
+    );
 }
 
 #[test]
-#[should_panic(expected = "closed")]
-fn test_cannot_contribute_after_deadline() {
+fn test_not_found_errors() {
     let env = Env::default();
     env.mock_all_auths();
 
     let contract_id = env.register(SplitEscrow, ());
     let client = SplitEscrowClient::new(&env, &contract_id);
+    let user = Address::generate(&env);
 
-    let organizer = Address::generate(&env);
-    let token_admin = Address::generate(&env);
-    let token = create_token(&env, &token_admin);
-    let token_sac = token::StellarAssetClient::new(&env, &token.address);
-
-    let participant = Address::generate(&env);
-    let share = 10_000_000i128;
-    token_sac.mint(&participant, &share);
-
-    let deadline = 1000u64;
-    let split_id = client.create(&organizer, &token.address, &(share * 2), &share, &deadline);
-
-    env.ledger().set_timestamp(deadline + 1);
-    client.contribute(&split_id, &participant);
+    assert_eq!(client.try_get(&99), Err(Ok(Error::SplitNotFound)));
+    assert_eq!(client.try_release(&99), Err(Ok(Error::SplitNotFound)));
+    assert_eq!(client.try_refund(&99, &user), Err(Ok(Error::SplitNotFound)));
+    assert!(!client.has_paid(&99, &user));
 }
 
 #[test]
-#[should_panic(expected = "goal not met")]
-fn test_cannot_release_if_goal_unmet() {
+#[should_panic]
+fn test_create_requires_organizer_auth() {
     let env = Env::default();
-    env.mock_all_auths();
-
     let contract_id = env.register(SplitEscrow, ());
     let client = SplitEscrowClient::new(&env, &contract_id);
-
     let organizer = Address::generate(&env);
     let token_admin = Address::generate(&env);
     let token = create_token(&env, &token_admin);
 
-    let split_id = client.create(&organizer, &token.address, &50_000_000, &10_000_000, &1000);
-    client.release(&split_id);
+    client.create(&organizer, &token.address, &100, &10, &1000);
 }

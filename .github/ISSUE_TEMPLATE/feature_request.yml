@@ -1,0 +1,30 @@
+name: Feature Request
+description: Propose a new feature or enhancement for Ping
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - contracts/split-escrow
+        - contracts/envelope-drop
+        - apps/bot
+        - apps/miniapp
+        - docs / tooling
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What problem does this solve and why is it valuable?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope & Acceptance Criteria
+      placeholder: |
+        - [ ] Implementation matches existing repo conventions
+        - [ ] Tests added and CI passes

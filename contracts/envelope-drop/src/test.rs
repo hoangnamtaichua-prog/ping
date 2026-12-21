@@ -1,7 +1,10 @@
 #![cfg(test)]
 
 use super::*;
-use soroban_sdk::{testutils::{Address as _, Ledger}, Address, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Events as _, Ledger},
+    Address, Env,
+};
 
 fn create_token_contract<'a>(env: &Env, admin: &Address) -> token::Client<'a> {
     let token_contract = env.register_stellar_asset_contract_v2(admin.clone());
@@ -9,7 +12,7 @@ fn create_token_contract<'a>(env: &Env, admin: &Address) -> token::Client<'a> {
 }
 
 #[test]
-fn test_create_and_multi_claim() {
+fn test_create_and_multi_claim_with_dust_conservation() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -26,33 +29,65 @@ fn test_create_and_multi_claim() {
     let contract_id = env.register(EnvelopeDrop, ());
     let client = EnvelopeDropClient::new(&env, &contract_id);
 
-    // Create envelope: 300 tokens divided among 3 claims (100 each), 1 hour duration
-    let drop_id = client.create(&creator, &token.address, &300, &3, &3600);
-    assert_eq!(token.balance(&contract_id), 300);
+    // 1000 / 3 = 333 each; last claim gets 334 (dust conserved).
+    let drop_id = client.create(&creator, &token.address, &1000, &3, &3600);
+    assert_eq!(token.balance(&contract_id), 1000);
+    assert!(!env.events().all().is_empty());
 
-    // User 1 claims
     let s1 = client.claim(&drop_id, &user1);
-    assert_eq!(s1, 100);
-    assert_eq!(token.balance(&user1), 100);
-
-    // User 2 claims
     let s2 = client.claim(&drop_id, &user2);
-    assert_eq!(s2, 100);
-    assert_eq!(token.balance(&user2), 100);
-
-    // User 3 claims last share
     let s3 = client.claim(&drop_id, &user3);
-    assert_eq!(s3, 100);
-    assert_eq!(token.balance(&user3), 100);
 
+    assert_eq!(s1, 333);
+    assert_eq!(s2, 333);
+    assert_eq!(s3, 334);
+    assert_eq!(s1 + s2 + s3, 1000);
+    assert!(client.has_claimed(&drop_id, &user1));
+    assert!(client.has_claimed(&drop_id, &user3));
     assert_eq!(token.balance(&contract_id), 0);
+
     let state = client.get(&drop_id);
     assert_eq!(state.claimed_count, 3);
     assert_eq!(state.remaining_amount, 0);
+
+    let user4 = Address::generate(&env);
+    assert_eq!(
+        client.try_claim(&drop_id, &user4),
+        Err(Ok(Error::AllClaimed))
+    );
 }
 
 #[test]
-#[should_panic(expected = "already claimed")]
+fn test_validation_errors() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let token = create_token_contract(&env, &admin);
+    let contract_id = env.register(EnvelopeDrop, ());
+    let client = EnvelopeDropClient::new(&env, &contract_id);
+
+    assert_eq!(
+        client.try_create(&creator, &token.address, &0, &2, &100),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(
+        client.try_create(&creator, &token.address, &100, &0, &100),
+        Err(Ok(Error::InvalidClaims))
+    );
+    assert_eq!(
+        client.try_create(&creator, &token.address, &100, &2, &0),
+        Err(Ok(Error::InvalidDuration))
+    );
+    assert_eq!(
+        client.try_create(&creator, &token.address, &1, &5, &100),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(client.try_get(&99), Err(Ok(Error::EnvelopeNotFound)));
+}
+
+#[test]
 fn test_cannot_claim_twice() {
     let env = Env::default();
     env.mock_all_auths();
@@ -70,18 +105,22 @@ fn test_cannot_claim_twice() {
 
     let drop_id = client.create(&creator, &token.address, &200, &2, &3600);
     client.claim(&drop_id, &user);
-    // Second claim must fail
-    client.claim(&drop_id, &user);
+    assert_eq!(
+        client.try_claim(&drop_id, &user),
+        Err(Ok(Error::AlreadyClaimed))
+    );
 }
 
 #[test]
-fn test_reclaim_after_expiry() {
+fn test_reclaim_after_expiry_boundary() {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().set_timestamp(100);
 
     let admin = Address::generate(&env);
     let creator = Address::generate(&env);
     let user1 = Address::generate(&env);
+    let user2 = Address::generate(&env);
 
     let token = create_token_contract(&env, &admin);
     let token_admin = token::StellarAssetClient::new(&env, &token.address);
@@ -91,18 +130,40 @@ fn test_reclaim_after_expiry() {
     let client = EnvelopeDropClient::new(&env, &contract_id);
 
     let drop_id = client.create(&creator, &token.address, &300, &3, &1000);
-    
-    // Only 1 user claims
     client.claim(&drop_id, &user1);
-    assert_eq!(token.balance(&contract_id), 200);
 
-    // Advance time past deadline
-    env.ledger().set_timestamp(2000);
+    // At exact deadline: still claimable, not reclaimable
+    env.ledger().set_timestamp(1100);
+    assert_eq!(client.try_reclaim(&drop_id), Err(Ok(Error::NotExpired)));
 
-    // Creator reclaims remaining 200
+    // Past deadline: claim rejected, reclaim succeeds
+    env.ledger().set_timestamp(1101);
+    assert_eq!(
+        client.try_claim(&drop_id, &user2),
+        Err(Ok(Error::EnvelopeExpired))
+    );
+
     let balance_before = token.balance(&creator);
     let reclaimed = client.reclaim(&drop_id);
     assert_eq!(reclaimed, 200);
     assert_eq!(token.balance(&creator), balance_before + 200);
     assert_eq!(token.balance(&contract_id), 0);
+
+    assert_eq!(
+        client.try_reclaim(&drop_id),
+        Err(Ok(Error::NothingToReclaim))
+    );
+}
+
+#[test]
+#[should_panic]
+fn test_create_requires_creator_auth() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let token = create_token_contract(&env, &admin);
+    let contract_id = env.register(EnvelopeDrop, ());
+    let client = EnvelopeDropClient::new(&env, &contract_id);
+
+    client.create(&creator, &token.address, &300, &3, &1000);
 }

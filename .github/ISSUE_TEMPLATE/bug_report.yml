@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a bug in Ping contracts, bot API, or Mini App
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - contracts/split-escrow
+        - contracts/envelope-drop
+        - apps/bot
+        - apps/miniapp
+        - docs / tooling
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened vs. what you expected? Include file paths and line numbers if known.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. ...
+        2. ...
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      placeholder: |
+        - [ ] Bug fixed
+        - [ ] Regression test added
