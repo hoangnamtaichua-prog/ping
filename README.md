@@ -62,6 +62,7 @@ Configured via environment variables:
 - `MINIAPP_URL`: URL of the deployed Telegram Mini App
 - `PORT`: HTTP API port (default: `3000`)
 - `HORIZON_URL`: Stellar Horizon endpoint (default: `https://horizon-testnet.stellar.org`)
+- `FIREBASE_SERVICE_ACCOUNT`: JSON string of your Firebase service account key for FCM.
 
 ### 3. Telegram Mini App (`apps/miniapp`)
 
@@ -75,6 +76,13 @@ npm run dev
 Supports in-browser testnet keypair generation, Friendbot testnet funding, Claimable Balance creation, and interactive Split escrow management.
 
 ---
+
+## Firebase Setup for Push Notifications (Android)
+1. Create a Firebase project in the [Firebase Console](https://console.firebase.google.com/).
+2. Add an Android app with package name `app.ping.usdc`.
+3. Download `google-services.json` and place it in `apps/miniapp/android/app/`.
+4. Go to Project Settings > Service Accounts and generate a new private key.
+5. Set the `FIREBASE_SERVICE_ACCOUNT` environment variable in your backend with the content of the JSON file.
 
 ## License
 MIT
